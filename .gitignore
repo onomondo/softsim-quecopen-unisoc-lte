@@ -10,3 +10,7 @@ build*/
 # QuecOpen SDK
 LTE01R03A07_C_SDK_U/*
 !LTE01R03A07_C_SDK_U/README.md
+
+# Quectel QDloader (private, distributed by Quectel)
+mac_vm/qdloader/*
+!mac_vm/qdloader/README.md
