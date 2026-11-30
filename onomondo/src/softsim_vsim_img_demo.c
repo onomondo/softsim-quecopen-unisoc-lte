@@ -15,6 +15,7 @@
 #include "ql_log.h"
 #include "ql_api_osi.h"
 #include "ql_api_vsim_adapt.h"
+#include "ql_power.h"
 #include "quec_at_engine.h"
 #include "quec_at_param.h"
 #include "quec_atresp.h"
@@ -62,6 +63,85 @@ static struct ss_context *apductx = NULL;
  * Tracked here because the core's flag clears only on a successful RESUME. */
 static bool suspended;     // SUSPEND answered 90xx/91xx
 static bool resume_window; // activated while suspended
+
+/* Workaround for a modem bug: after a REFRESH that re-initialises the SIM, the modem
+ * no longer forwards SMS-PP data download to the SIM, so no further OTA reaches it.
+ * Only a module reboot clears that. When an OTA (ENVELOPE) changes EF.IMSI, reboot
+ * once the REFRESH has been carried out. */
+#define IMSI_EF_MAX_LEN 32
+#define IMSI_RESET_REFRESH_WAIT_S 60 // longest wait for the REFRESH card reset
+#define IMSI_RESET_SETTLE_S 15       // let the modem finish the SIM re-init first
+static uint8_t baseline_imsi[IMSI_EF_MAX_LEN];
+static size_t baseline_imsi_len; // 0: no baseline, the check is off
+static volatile bool imsi_reset_pending;
+static volatile bool imsi_reset_card_reset_seen;
+static ql_task_t imsi_reset_task = NULL;
+
+/* Read EF.IMSI as stored; the bytes are only compared, so the encoding does not matter.
+ * Returns the length read, 0 on error. */
+static size_t prv_read_imsi_ef(uint8_t *buf, size_t buf_len)
+{
+    char path[SS_STORAGE_PATH_MAX + 1];
+    int path_len = snprintf(path, sizeof(path), "%s" PATH_SEPARATOR "3f00" PATH_SEPARATOR "7ff0" PATH_SEPARATOR "6f07",
+                            ss_storage_get_path());
+    if (path_len < 0 || (size_t)path_len >= sizeof(path))
+        return 0;
+
+    ss_FILE f = ss_fopen(path, "r");
+    if (!f)
+        return 0;
+    size_t len = ss_fread(buf, 1, buf_len, f);
+    ss_fclose(f);
+    return len;
+}
+
+static void prv_update_imsi_baseline(void)
+{
+    baseline_imsi_len = prv_read_imsi_ef(baseline_imsi, sizeof(baseline_imsi));
+    if (baseline_imsi_len == 0)
+        QL_VSIM_IMG_LOG("EF.IMSI unreadable, reset after IMSI change disabled");
+}
+
+static void prv_imsi_reset_thread(void *arg)
+{
+    /* REFRESH 04 makes the modem reset the card; wait for that, or give up waiting
+     * (another REFRESH mode, or no REFRESH at all) and reboot anyway. */
+    for (int i = 0; i < IMSI_RESET_REFRESH_WAIT_S && !imsi_reset_card_reset_seen; i++)
+        ql_rtos_task_sleep_s(1);
+
+    QL_VSIM_IMG_LOG("IMSI changed by OTA (card reset %s), module reset in %d s",
+                    imsi_reset_card_reset_seen ? "seen" : "not seen", IMSI_RESET_SETTLE_S);
+    ql_rtos_task_sleep_s(IMSI_RESET_SETTLE_S);
+
+    /* The reset is carried out asynchronously, so this usually returns first */
+    int rc = ql_power_reset(RESET_NORMAL);
+    QL_VSIM_IMG_LOG("module reset requested (rc %d)", rc);
+    imsi_reset_task = NULL;
+    ql_rtos_task_delete(NULL);
+}
+
+/* Called after each ENVELOPE: an OTA is the only way EF.IMSI changes at runtime. */
+static void prv_check_imsi_change(void)
+{
+    uint8_t imsi[IMSI_EF_MAX_LEN];
+
+    if (imsi_reset_pending || baseline_imsi_len == 0)
+        return;
+
+    size_t len = prv_read_imsi_ef(imsi, sizeof(imsi));
+    if (len == 0 || (len == baseline_imsi_len && memcmp(imsi, baseline_imsi, len) == 0))
+        return;
+
+    imsi_reset_pending = true;
+    imsi_reset_card_reset_seen = false;
+    if (ql_rtos_task_create(&imsi_reset_task, VSIM_TASK_STACK_SIZE, APP_PRIORITY_NORMAL, "SSIMRST",
+                            prv_imsi_reset_thread, NULL, 5) != QL_OSI_SUCCESS)
+    {
+        QL_VSIM_IMG_LOG("IMSI changed, but the reset task could not start");
+        imsi_reset_pending = false;
+        prv_update_imsi_baseline(); // do not retry on every ENVELOPE
+    }
+}
 
 /* Commands a suspended card takes before RESUME (TS 102 221 14.5.6);
  * GET RESPONSE completes such a SELECT under T=0. */
@@ -111,6 +191,10 @@ static int prv_process_apdu(uint8_t *apdu_req, uint16_t apdu_req_len, uint8_t *a
             ss_reset(apductx); // any other command drops the kept state
     }
 
+    // STATUS is the terminal's proactive poll: run the core's proactive tasks first
+    if (apdu_req_len >= 2 && apdu_req[1] == 0xF2)
+        ss_poll(apductx);
+
     size_t request_len = apdu_req_len;
 
     apdu_rsp_buf.len = ss_application_apdu_transact(apductx, apdu_rsp_buf.data, APDU_MAX_LEN + 2, apdu_req, &request_len);
@@ -130,6 +214,9 @@ static int prv_process_apdu(uint8_t *apdu_req, uint16_t apdu_req_len, uint8_t *a
         ss_reset(apductx); // a failed RESUME drops the state too (11.1.22.3)
     if (suspend_cmd && apdu_req[2] == 0x00)
         suspended = rsp_ok;
+
+    if (apdu_req_len >= 2 && apdu_req[1] == 0xC2) // ENVELOPE
+        prv_check_imsi_change();
 
     // Copy response data
     memcpy(apdu_rsp, apdu_rsp_buf.data, apdu_rsp_buf.len);
@@ -158,6 +245,9 @@ static uint16_t prv_process_reset(uint8_t *atr_data, uint8_t *atr_size, uint8_t 
     resume_window = suspended;
     if (!suspended)
         ss_reset(apductx);
+
+    if (imsi_reset_pending)
+        imsi_reset_card_reset_seen = true;
 
     *atr_size = ATR_DEFAULT_SIZE;
     size_t atr_len = ss_atr(apductx, atr_data, *atr_size);
@@ -273,7 +363,10 @@ void ql_exec_softsim_cmd(atCommand_t *cmd)
         const char *data_str = quec_atParamStr(cmd->params[0], &paramok);
 
         if (onomondo_profile_provisioning(data_str) == 0)
+        {
+            prv_update_imsi_baseline(); // a provisioned IMSI is not an OTA change
             quec_atCmdResp(cmd->engine, ATCI_RESULT_CODE_OK, CMD_RC_OK);
+        }
         else
             quec_atCmdResp(cmd->engine, ATCI_RESULT_CODE_ERROR, ERR_AT_CME_SIM_FAILURE);
     }
@@ -338,6 +431,8 @@ int vsim_poweron_enter(uint32_t ind_type, void *ctx)
                 return -1;
             }
         }
+
+        prv_update_imsi_baseline();
 
         apductx = ss_new_ctx();
 
