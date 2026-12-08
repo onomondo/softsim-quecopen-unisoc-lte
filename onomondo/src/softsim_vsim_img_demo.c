@@ -47,6 +47,11 @@
 #define APDU_ERROR_UNSPECIFIED 0x6A82
 #define ATR_DEFAULT_SIZE 25
 
+// SUSPEND UICC (TS 102 221 11.1.22)
+#define INS_SUSPEND_UICC 0x76
+#define P1_SUSPEND_UICC_SUSPEND 0x00
+#define P1_SUSPEND_UICC_RESUME 0x01
+
 // APDU response structure
 typedef struct
 {
@@ -65,8 +70,11 @@ static bool resume_window; // activated while suspended
 
 /* Commands a suspended card takes before RESUME (TS 102 221 14.5.6);
  * GET RESPONSE completes such a SELECT under T=0. */
-static bool prv_keeps_suspended_state(const uint8_t *apdu)
+static bool prv_keeps_suspended_state(const uint8_t *apdu, size_t len)
 {
+    if (len < 4)
+        return true; // too short to be a command; leave the kept state alone
+
     switch (apdu[1])
     {
     case 0xA4: // SELECT, unless by AID
@@ -79,6 +87,20 @@ static bool prv_keeps_suspended_state(const uint8_t *apdu)
     default:
         return false;
     }
+}
+
+static bool prv_is_suspend_uicc(const uint8_t *apdu, size_t len)
+{
+    return len >= 4 &&
+           apdu[1] == INS_SUSPEND_UICC &&
+           apdu[2] == P1_SUSPEND_UICC_SUSPEND;
+}
+
+static bool prv_is_resume_uicc(const uint8_t *apdu, size_t len)
+{
+    return len >= 4 &&
+           apdu[1] == INS_SUSPEND_UICC &&
+           apdu[2] == P1_SUSPEND_UICC_RESUME;
 }
 
 /**
@@ -99,14 +121,15 @@ static int prv_process_apdu(uint8_t *apdu_req, uint16_t apdu_req_len, uint8_t *a
         return SOFTSIM_ERROR_INVALID_PARAMS;
     }
 
-    // SUSPEND UICC (INS 76): P1 00 suspends, P1 01 resumes
-    bool suspend_cmd = apdu_req_len >= 4 && apdu_req[1] == 0x76;
+    bool suspending = prv_is_suspend_uicc(apdu_req, apdu_req_len);
     bool resuming = false;
 
-    if (resume_window && apdu_req_len >= 4 && !prv_keeps_suspended_state(apdu_req))
+    if (resume_window && !prv_keeps_suspended_state(apdu_req, apdu_req_len))
     {
-        resume_window = suspended = false;
-        resuming = suspend_cmd && apdu_req[2] == 0x01;
+        resume_window = false;
+        suspended = false;
+
+        resuming = prv_is_resume_uicc(apdu_req, apdu_req_len);
         if (!resuming)
             ss_reset(apductx); // any other command drops the kept state
     }
@@ -128,7 +151,7 @@ static int prv_process_apdu(uint8_t *apdu_req, uint16_t apdu_req_len, uint8_t *a
 
     if (resuming && !rsp_ok)
         ss_reset(apductx); // a failed RESUME drops the state too (11.1.22.3)
-    if (suspend_cmd && apdu_req[2] == 0x00)
+    if (suspending)
         suspended = rsp_ok;
 
     // Copy response data
