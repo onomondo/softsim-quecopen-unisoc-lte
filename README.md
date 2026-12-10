@@ -9,7 +9,9 @@ This project aims to demonstrate how the SoftSIM UICC form factor can be integra
 `git clone --recurse-submodules git@github.com:onomondo/softsim-quecopen-unisoc-lte.git`
 
 #### Build SoftSIM firmware within a docker container
-`docker compose run dev ./build.sh`
+`docker compose run dev ./build.sh` (builds the EG912UGL_AA)
+
+`docker compose run dev ./build.sh EG915UEU_AB` (any model with a vSIM core image in `patch/cores/`)
 
 > [!Note]
 > The QuecOpen SDK (LTE01R03A07_C_SDK_U) cannot be published with this repository and must be obtained directly from Quectel.
